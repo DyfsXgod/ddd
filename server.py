@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 from __future__ import annotations
 
 import argparse
@@ -6,19 +5,18 @@ import hashlib
 import json
 import os
 import re
-import secrets
-import socket
 import sys
-import tempfile
-import threading
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
+import psycopg
+from psycopg.rows import dict_row
+
 ROOT = Path(__file__).resolve().parent
-DATA_FILE = ROOT / "tasks.json"
 INDEX_FILE = ROOT / "index.html"
+
 DEFAULT_PORT = 8000
 MAX_TASKS = 500
 MAX_TEXT = 200
@@ -31,10 +29,13 @@ SECURITY_HEADERS = {
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "no-referrer",
 }
-HTML_CSP = ("default-src 'none'; style-src 'unsafe-inline'; "
-            "script-src 'unsafe-inline'; connect-src 'self'; "
-            "img-src 'self' data:; base-uri 'none'; form-action 'self'; "
-            "frame-ancestors 'none'")
+
+HTML_CSP = (
+    "default-src 'none'; style-src 'unsafe-inline'; "
+    "script-src 'unsafe-inline'; connect-src 'self'; "
+    "img-src 'self' data:; base-uri 'none'; form-action 'self'; "
+    "frame-ancestors 'none'"
+)
 
 
 class ApiError(Exception):
@@ -52,110 +53,134 @@ def digest(payload: bytes) -> str:
 def clean_text(value) -> str:
     if not isinstance(value, str):
         raise ApiError(400, "Текст задачи должен быть строкой")
+
     text = value.strip()
+
     if not text:
         raise ApiError(400, "Текст задачи не может быть пустым")
+
     if len(text) > MAX_TEXT:
         raise ApiError(400, f"Текст задачи не длиннее {MAX_TEXT} символов")
+
     return text
 
 
-# --------------------------------------------------------------------------
-# Хранилище: блокировка, проверка данных, атомарная запись
-# --------------------------------------------------------------------------
+# ------------------------------------------------------------------
+# PostgreSQL
+# ------------------------------------------------------------------
 
 class TaskStore:
-    def __init__(self, path: Path):
-        self.path = path
-        self._lock = threading.RLock()
+    def __init__(self, database_url: str):
+        self.database_url = database_url
+        self._create_table()
 
-    def list(self) -> tuple[list, str]:
-        with self._lock:
-            tasks, version = self._load()
-            return [dict(task) for task in tasks], version
+    def _connect(self):
+        return psycopg.connect(
+            self.database_url,
+            row_factory=dict_row,
+            connect_timeout=10
+        )
 
-    def create(self, text: str) -> tuple[dict, str]:
-        with self._lock:
-            tasks, _ = self._load()
-            if len(tasks) >= MAX_TASKS:
-                raise ApiError(409, f"Достигнут лимит задач ({MAX_TASKS})")
-            existing = {task["id"] for task in tasks}
-            while True:
-                task_id = secrets.token_hex(8)
-                if task_id not in existing:
-                    break
-            task = {"id": task_id, "text": text, "done": False}
-            tasks.append(task)
-            return dict(task), self._save(tasks)
+    def _create_table(self):
+        with self._connect() as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS tasks (
+                    id VARCHAR(16) PRIMARY KEY,
+                    text VARCHAR(200) NOT NULL,
+                    done BOOLEAN NOT NULL DEFAULT FALSE,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+            """)
 
-    def set_done(self, task_id: str, done: bool) -> tuple[dict, str]:
-        with self._lock:
-            tasks, _ = self._load()
-            for task in tasks:
-                if task["id"] == task_id:
-                    task["done"] = done
-                    return dict(task), self._save(tasks)
-            raise ApiError(404, "Задача не найдена")
+        print("PostgreSQL: таблица tasks готова.")
 
-    def delete(self, task_id: str) -> str:
-        with self._lock:
-            tasks, _ = self._load()
-            remaining = [task for task in tasks if task["id"] != task_id]
-            if len(remaining) == len(tasks):
-                raise ApiError(404, "Задача не найдена")
-            return self._save(remaining)
+    def _get_tasks(self, conn):
+        rows = conn.execute("""
+            SELECT id, text, done
+            FROM tasks
+            ORDER BY created_at ASC, id ASC
+        """).fetchall()
 
-    def _load(self) -> tuple[list, str]:
-        try:
-            raw = self.path.read_bytes()
-        except FileNotFoundError:
-            return [], digest(b"[]")
-        except OSError as exc:
-            raise ApiError(500, "Не удалось прочитать tasks.json") from exc
-        try:
-            data = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ApiError(500, "Файл tasks.json повреждён. Исправьте его "
-                                "вручную или замените на [].") from exc
-        if not isinstance(data, list):
-            raise ApiError(500, "Файл tasks.json должен содержать список задач")
-        tasks = []
-        for item in data:
-            if not isinstance(item, dict):
-                raise ApiError(500, "Файл tasks.json содержит некорректную задачу")
-            task_id = item.get("id")
-            text = item.get("text")
-            done = item.get("done")
-            if (not isinstance(task_id, str)
-                    or not re.fullmatch(r"[0-9a-f]{16}", task_id)):
-                raise ApiError(500, "Файл tasks.json содержит некорректный id")
-            if (not isinstance(text, str) or not text or len(text) > MAX_TEXT
-                    or not isinstance(done, bool)):
-                raise ApiError(500, "Файл tasks.json содержит некорректную задачу")
-            tasks.append({"id": task_id, "text": text, "done": done})
-        return tasks, digest(raw)
+        return [
+            {
+                "id": row["id"],
+                "text": row["text"],
+                "done": row["done"]
+            }
+            for row in rows
+        ]
 
-    def _save(self, tasks: list) -> str:
-        payload = json.dumps(tasks, ensure_ascii=False, indent=2).encode("utf-8")
-        fd, tmp_name = tempfile.mkstemp(prefix="tasks.", suffix=".tmp", dir=str(ROOT))
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp_name, self.path)
-        except BaseException:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+    def _version(self, tasks):
+        payload = json.dumps(
+            tasks,
+            ensure_ascii=False,
+            indent=2
+        ).encode("utf-8")
+
         return digest(payload)
 
+    def list(self):
+        with self._connect() as conn:
+            tasks = self._get_tasks(conn)
+            return tasks, self._version(tasks)
 
-# --------------------------------------------------------------------------
+    def create(self, text: str):
+        with self._connect() as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) AS total FROM tasks"
+            ).fetchone()["total"]
+
+            if count >= MAX_TASKS:
+                raise ApiError(409, f"Достигнут лимит задач ({MAX_TASKS})")
+
+            task = {
+                "id": os.urandom(8).hex(),
+                "text": text,
+                "done": False
+            }
+
+            conn.execute("""
+                INSERT INTO tasks (id, text, done)
+                VALUES (%s, %s, %s)
+            """, (task["id"], task["text"], task["done"]))
+
+            tasks = self._get_tasks(conn)
+            return task, self._version(tasks)
+
+    def set_done(self, task_id: str, done: bool):
+        with self._connect() as conn:
+            row = conn.execute("""
+                UPDATE tasks
+                SET done = %s
+                WHERE id = %s
+                RETURNING id, text, done
+            """, (done, task_id)).fetchone()
+
+            if row is None:
+                raise ApiError(404, "Задача не найдена")
+
+            task = dict(row)
+            tasks = self._get_tasks(conn)
+
+            return task, self._version(tasks)
+
+    def delete(self, task_id: str):
+        with self._connect() as conn:
+            result = conn.execute("""
+                DELETE FROM tasks
+                WHERE id = %s
+            """, (task_id,))
+
+            if result.rowcount == 0:
+                raise ApiError(404, "Задача не найдена")
+
+            tasks = self._get_tasks(conn)
+            return self._version(tasks)
+
+
+# ------------------------------------------------------------------
 # HTTP
-# --------------------------------------------------------------------------
+# ------------------------------------------------------------------
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "CloudTask"
@@ -163,238 +188,294 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 30
 
-    def do_GET(self) -> None:
+    def do_GET(self):
         self._dispatch("GET")
 
-    def do_HEAD(self) -> None:
+    def do_HEAD(self):
         self._dispatch("HEAD")
 
-    def do_POST(self) -> None:
+    def do_POST(self):
         self._dispatch("POST")
 
-    def do_PATCH(self) -> None:
+    def do_PATCH(self):
         self._dispatch("PATCH")
 
-    def do_DELETE(self) -> None:
+    def do_DELETE(self):
         self._dispatch("DELETE")
 
-    def handle_one_request(self) -> None:
+    def handle_one_request(self):
         try:
             super().handle_one_request()
-        except (BrokenPipeError, ConnectionResetError, TimeoutError,
-                OSError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
             self.close_connection = True
 
-    def _dispatch(self, method: str) -> None:
+    def _dispatch(self, method):
         self._body = b""
         self._body_ok = True
+
         try:
             self._read_body()
             path = urlparse(self.path).path
+
             if path in ("/", "/index.html"):
                 if method not in ("GET", "HEAD"):
                     raise ApiError(405, "Метод не разрешён", "GET, HEAD")
+
                 return self._serve_index(head=method == "HEAD")
+
             if path == "/favicon.ico":
                 return self._send_empty(204)
+
             if path == "/api/tasks":
                 if method == "GET":
                     tasks, version = self.server.store.list()
-                    return self._send_json(200, {"tasks": tasks, "version": version})
+                    return self._send_json(
+                        200,
+                        {"tasks": tasks, "version": version}
+                    )
+
                 if method == "POST":
                     payload = self._read_json()
-                    task, version = self.server.store.create(clean_text(payload.get("text")))
-                    return self._send_json(201, {"task": task, "version": version})
+                    task, version = self.server.store.create(
+                        clean_text(payload.get("text"))
+                    )
+                    return self._send_json(
+                        201,
+                        {"task": task, "version": version}
+                    )
+
                 raise ApiError(405, "Метод не разрешён", "GET, POST")
+
             match = TASK_PATH.fullmatch(path)
+
             if match:
                 task_id = match.group(1)
+
                 if method == "PATCH":
                     payload = self._read_json()
+
                     if "done" not in payload:
                         raise ApiError(400, "Нужно поле done (true или false)")
+
                     if not isinstance(payload["done"], bool):
                         raise ApiError(400, "Поле done должно быть true или false")
-                    task, version = self.server.store.set_done(task_id, payload["done"])
-                    return self._send_json(200, {"task": task, "version": version})
+
+                    task, version = self.server.store.set_done(
+                        task_id,
+                        payload["done"]
+                    )
+
+                    return self._send_json(
+                        200,
+                        {"task": task, "version": version}
+                    )
+
                 if method == "DELETE":
                     version = self.server.store.delete(task_id)
-                    return self._send_json(200, {"ok": True, "version": version})
+
+                    return self._send_json(
+                        200,
+                        {"ok": True, "version": version}
+                    )
+
                 raise ApiError(405, "Метод не разрешён", "PATCH, DELETE")
+
             raise ApiError(404, "Не найдено")
+
         except ApiError as exc:
             if not self._body_ok:
                 self.close_connection = True
+
             headers = {"Allow": exc.allow} if exc.allow else None
             self._send_json(exc.status, {"error": exc.message}, headers)
+
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
+
         except Exception:
             traceback.print_exc()
+
             try:
                 self._send_json(500, {"error": "Внутренняя ошибка сервера"})
             except Exception:
                 self.close_connection = True
 
-    # ---- тело запроса -----------------------------------------------------
+    # ---- Запросы ---------------------------------------------------
 
-    def _read_body(self) -> None:
+    def _read_body(self):
         raw_length = self.headers.get("Content-Length")
+
         if raw_length is None:
             return
+
         try:
             length = int(raw_length)
         except ValueError:
             self._body_ok = False
             self.close_connection = True
             raise ApiError(400, "Некорректный Content-Length")
+
         if length < 0 or length > MAX_BODY:
             self._body_ok = False
             self.close_connection = True
             raise ApiError(413, "Слишком большой запрос")
+
         if length:
             data = self.rfile.read(length)
+
             if len(data) != length:
                 self._body_ok = False
                 self.close_connection = True
                 raise ApiError(400, "Запрос оборван")
+
             self._body = data
 
-    def _read_json(self) -> dict:
-        content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+    def _read_json(self):
+        content_type = (
+            self.headers.get("Content-Type") or ""
+        ).split(";")[0].strip().lower()
+
         if content_type != "application/json":
             raise ApiError(415, "Ожидается Content-Type: application/json")
+
         try:
             payload = json.loads(self._body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ApiError(400, "Некорректный JSON") from exc
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ApiError(400, "Некорректный JSON")
+
         if not isinstance(payload, dict):
             raise ApiError(400, "Ожидается JSON-объект")
+
         return payload
 
-    # ---- ответы -----------------------------------------------------------
+    # ---- Ответы ----------------------------------------------------
 
-    def _send_bytes(self, status: int, body: bytes, content_type: str,
-                    headers: dict | None = None, *, head: bool = False,
-                    cache: str = "no-store") -> None:
+    def _send_bytes(
+        self,
+        status,
+        body,
+        content_type,
+        headers=None,
+        head=False,
+        cache="no-store"
+    ):
         try:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", cache)
+
             for key, value in SECURITY_HEADERS.items():
                 self.send_header(key, value)
+
             if headers:
                 for key, value in headers.items():
                     self.send_header(key, value)
+
             if self.close_connection:
                 self.send_header("Connection", "close")
+
             self.end_headers()
+
             if body and not head:
                 self.wfile.write(body)
+
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
 
-    def _send_json(self, status: int, payload: dict,
-                   headers: dict | None = None) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self._send_bytes(status, body, "application/json; charset=utf-8", headers)
+    def _send_json(self, status, payload, headers=None):
+        body = json.dumps(
+            payload,
+            ensure_ascii=False
+        ).encode("utf-8")
 
-    def _send_empty(self, status: int) -> None:
+        self._send_bytes(
+            status,
+            body,
+            "application/json; charset=utf-8",
+            headers
+        )
+
+    def _send_empty(self, status):
         try:
             self.send_response(status)
+
             for key, value in SECURITY_HEADERS.items():
                 self.send_header(key, value)
+
             self.end_headers()
+
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
 
-    def _serve_index(self, head: bool) -> None:
+    def _serve_index(self, head):
         try:
             body = INDEX_FILE.read_bytes()
-        except OSError as exc:
-            raise ApiError(500, "Файл index.html не найден") from exc
-        self._send_bytes(200, body, "text/html; charset=utf-8",
-                         {"Content-Security-Policy": HTML_CSP},
-                         head=head, cache="no-cache")
+        except OSError:
+            raise ApiError(500, "Файл index.html не найден")
+
+        self._send_bytes(
+            200,
+            body,
+            "text/html; charset=utf-8",
+            {"Content-Security-Policy": HTML_CSP},
+            head=head,
+            cache="no-cache"
+        )
 
 
 class CloudTaskServer(ThreadingHTTPServer):
     daemon_threads = True
-    # На Windows SO_REUSEADDR позволил бы второму процессу занять тот же порт.
-    allow_reuse_address = (os.name != "nt")
+    allow_reuse_address = True
 
 
-# --------------------------------------------------------------------------
+# ------------------------------------------------------------------
 # Запуск
-# --------------------------------------------------------------------------
+# ------------------------------------------------------------------
 
-def local_ipv4_addresses() -> list[str]:
-    found: list[str] = []
-    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        probe.connect(("192.0.2.1", 9))
-        found.append(probe.getsockname()[0])
-    except OSError:
-        pass
-    finally:
-        probe.close()
-    try:
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            found.append(info[4][0])
-    except OSError:
-        pass
-    result = []
-    for ip in found:
-        if ip.startswith(("127.", "169.254.", "0.")):
-            continue
-        if ip not in result:
-            result.append(ip)
-    return result
+def main(argv=None):
+    if not os.environ.get("DATABASE_URL"):
+        print("Ошибка: не задана переменная DATABASE_URL")
+        return 1
 
+    port_default = int(os.environ.get("PORT", DEFAULT_PORT))
 
-def main(argv=None) -> int:
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(errors="replace", line_buffering=True)
-        except (AttributeError, ValueError):
-            pass
-
-    parser = argparse.ArgumentParser(description="CloudTask — список задач")
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT,
-                        help=f"порт сервера (по умолчанию {DEFAULT_PORT})")
+    parser = argparse.ArgumentParser(description="CloudTask")
+    parser.add_argument("--port", type=int, default=port_default)
     args = parser.parse_args(argv)
+
     if not 1 <= args.port <= 65535:
-        print("Ошибка: порт должен быть в диапазоне 1..65535")
+        print("Ошибка: некорректный порт")
         return 2
+
     if not INDEX_FILE.is_file():
         print("Ошибка: рядом с server.py нет index.html")
         return 1
 
     try:
+        store = TaskStore(os.environ["DATABASE_URL"])
         httpd = CloudTaskServer(("0.0.0.0", args.port), Handler)
-    except OSError as exc:
-        print(f"Не удалось занять порт {args.port}: {exc}")
-        print("Порт уже используется. Закройте другой экземпляр сервера")
-        print(f"или запустите: python server.py --port {args.port + 1}")
+        httpd.store = store
+
+    except Exception:
+        traceback.print_exc()
+        print("Не удалось запустить CloudTask или подключиться к PostgreSQL.")
         return 1
 
-    httpd.store = TaskStore(DATA_FILE)
     print()
     print("CloudTask запущен.")
-    print(f"  На этом компьютере:  http://localhost:{args.port}")
-    for ip in local_ipv4_addresses():
-        print(f"  В локальной сети:    http://{ip}:{args.port}")
-    print(f"  Файл с задачами:     {DATA_FILE}")
+    print(f"Порт: {args.port}")
+    print("Хранилище: PostgreSQL")
+    print("Таблица tasks готова.")
     print()
-    print("Остановка сервера: Ctrl+C или закрыть это окно.")
-    print()
+
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
-        print("\nОстановка CloudTask...")
+        print("Остановка CloudTask...")
     finally:
         httpd.server_close()
+
     return 0
 
 
