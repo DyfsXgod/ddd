@@ -1,1 +1,245 @@
 <!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CloudTask — менеджер задач</title><style>*{box-sizing:border-box}body{font:16px system-ui,sans-serif;background:#eef2f8;color:#17243b;margin:0}main{max-width:760px;margin:65px auto;padding:24px}article{background:white;padding:28px;border-radius:22px;box-shadow:0 12px 45px #17243b15}h1{font-size:36px;margin:10px 0}p{color:#63728a}form,li,nav{display:flex;gap:10px;align-items:center;flex-wrap:wrap}input[type=text]{flex:1;min-width:150px;padding:14px;border:1px solid #ccd5e4;border-radius:10px;font:inherit}button{border:0;border-radius:10px;padding:12px;background:#315bce;color:white;cursor:pointer;font:inherit}nav button,li button{background:#edf1fa;color:#315bce}nav button.active{background:#315bce;color:white}ul{padding:0;list-style:none}li{padding:15px 0;border-bottom:1px solid #e5eaf1}li span{flex:1;overflow-wrap:anywhere}li.done span{text-decoration:line-through;color:#8793a5}input[type=checkbox]{width:20px;height:20px;accent-color:#315bce}progress{width:100%;accent-color:#315bce;height:12px}small{color:#63728a}footer{text-align:center;margin-top:24px;color:#63728a;font-size:13px}</style></head><body><main><article><small>☁ CLOUDTASK / ВЕБ-ПРИЛОЖЕНИЕ</small><h1>Мои задачи</h1><p>Планируйте дела и отслеживайте выполнение.</p><p id="stats"></p><progress id="progress" max="1" value="0"></progress><form id="form"><input id="task" type="text" maxlength="200" placeholder="Введите новую задачу" required aria-label="Новая задача"><button>Добавить</button></form><p></p><nav id="filters"><button data-filter="all" class="active">Все</button><button data-filter="open">Активные</button><button data-filter="done">Выполненные</button></nav><ul id="list"></ul><small>Задачи сохраняются в браузере на этом устройстве.</small></article><footer>CloudTask · HTML / CSS / JavaScript · Cloud hosting</footer></main><script>const $=id=>document.getElementById(id);let tasks;try{tasks=JSON.parse(localStorage.getItem('cloudtask-v1')||'null')}catch{}if(!Array.isArray(tasks))tasks=[{id:'a',text:'Подготовить учебный проект',done:true},{id:'b',text:'Проверить работу сервиса',done:false}];let filter='all';function render(){try{localStorage.setItem('cloudtask-v1',JSON.stringify(tasks))}catch{}const count=tasks.filter(t=>t.done).length;$('stats').textContent=`Выполнено: ${count} из ${tasks.length}`;$('progress').value=tasks.length?count/tasks.length:0;$('list').replaceChildren();const visible=tasks.filter(t=>filter==='all'||(filter==='done'?t.done:!t.done));if(!visible.length){const li=document.createElement('li');li.textContent='Нет задач';$('list').append(li)}for(const t of visible){const li=document.createElement('li');li.className=t.done?'done':'';const cb=document.createElement('input');cb.type='checkbox';cb.checked=t.done;cb.setAttribute('aria-label','Отметить выполнение');cb.onchange=()=>{t.done=cb.checked;render()};const span=document.createElement('span');span.textContent=t.text;const del=document.createElement('button');del.textContent='Удалить';del.onclick=()=>{tasks=tasks.filter(x=>x.id!==t.id);render()};li.append(cb,span,del);$('list').append(li)}}$('form').onsubmit=e=>{e.preventDefault();const value=$('task').value.trim();if(!value)return;tasks.push({id:Date.now()+'-'+Math.random(),text:value,done:false});$('task').value='';filter='all';document.querySelectorAll('#filters button').forEach(b=>b.classList.toggle('active',b.dataset.filter===filter));render()};$('filters').onclick=e=>{if(!e.target.dataset.filter)return;filter=e.target.dataset.filter;document.querySelectorAll('#filters button').forEach(b=>b.classList.toggle('active',b.dataset.filter===filter));render()};render();</script></body></html>
+<script>
+const $ = id => document.getElementById(id);
+
+let tasks = [];
+let filter = 'all';
+let loading = true;
+
+function setStatus(message = '', isError = false) {
+  $('status').textContent = message;
+  $('status').classList.toggle('error', isError);
+}
+
+async function api(url, options = {}) {
+  const response = await fetch(url, {
+    ...options,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(options.headers || {})
+    },
+    cache: 'no-store'
+  });
+
+  const text = await response.text();
+  let data = {};
+
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    throw new Error('Сервер вернул некорректный ответ.');
+  }
+
+  if (!response.ok) {
+    throw new Error(
+      data.error || data.message || `Ошибка сервера: ${response.status}`
+    );
+  }
+
+  return data;
+}
+
+function render() {
+  const completed = tasks.filter(task => task.done).length;
+
+  $('stats').textContent = loading
+    ? 'Загрузка задач...'
+    : `Выполнено: ${completed} из ${tasks.length}`;
+
+  $('progress').value = tasks.length
+    ? completed / tasks.length
+    : 0;
+
+  $('list').replaceChildren();
+
+  const visible = tasks.filter(task =>
+    filter === 'all' ||
+    (filter === 'done' ? task.done : !task.done)
+  );
+
+  if (!loading && visible.length === 0) {
+    const li = document.createElement('li');
+
+    li.textContent = tasks.length
+      ? 'В этом списке пока нет задач'
+      : 'Пока нет задач. Добавьте первую!';
+
+    $('list').append(li);
+    return;
+  }
+
+  for (const task of visible) {
+    const li = document.createElement('li');
+    li.className = task.done ? 'done' : '';
+
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.checked = Boolean(task.done);
+    checkbox.setAttribute('aria-label', 'Отметить выполнение');
+    checkbox.disabled = loading;
+
+    checkbox.addEventListener('change', () => {
+      changeTask(task.id, checkbox.checked);
+    });
+
+    const span = document.createElement('span');
+    span.textContent = task.text;
+
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.textContent = 'Удалить';
+    del.disabled = loading;
+
+    del.addEventListener('click', () => {
+      deleteTask(task.id);
+    });
+
+    li.append(checkbox, span, del);
+    $('list').append(li);
+  }
+}
+
+async function loadTasks() {
+  loading = true;
+  render();
+
+  try {
+    const data = await api('/api/tasks', {
+      method: 'GET'
+    });
+
+    tasks = Array.isArray(data.tasks) ? data.tasks : [];
+    setStatus('');
+
+  } catch (error) {
+    setStatus(
+      `Не удалось загрузить задачи: ${error.message}`,
+      true
+    );
+
+  } finally {
+    loading = false;
+    render();
+  }
+}
+
+async function addTask(text) {
+  $('addButton').disabled = true;
+
+  try {
+    const data = await api('/api/tasks', {
+      method: 'POST',
+      body: JSON.stringify({ text })
+    });
+
+    if (data.task) {
+      tasks.push(data.task);
+    } else {
+      await loadTasks();
+    }
+
+    $('task').value = '';
+    filter = 'all';
+    updateFilterButtons();
+
+    setStatus('Задача сохранена в облачной базе данных.');
+    render();
+
+  } catch (error) {
+    setStatus(
+      `Не удалось сохранить задачу: ${error.message}`,
+      true
+    );
+
+  } finally {
+    $('addButton').disabled = false;
+  }
+}
+
+async function changeTask(id, done) {
+  try {
+    const data = await api(
+      `/api/tasks/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ done })
+      }
+    );
+
+    if (data.task) {
+      tasks = tasks.map(task =>
+        task.id === id ? data.task : task
+      );
+    } else {
+      await loadTasks();
+    }
+
+    setStatus('Изменения сохранены.');
+    render();
+
+  } catch (error) {
+    setStatus(
+      `Не удалось изменить задачу: ${error.message}`,
+      true
+    );
+
+    await loadTasks();
+  }
+}
+
+async function deleteTask(id) {
+  try {
+    await api(
+      `/api/tasks/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE'
+      }
+    );
+
+    tasks = tasks.filter(task => task.id !== id);
+
+    setStatus('Задача удалена.');
+    render();
+
+  } catch (error) {
+    setStatus(
+      `Не удалось удалить задачу: ${error.message}`,
+      true
+    );
+  }
+}
+
+function updateFilterButtons() {
+  document.querySelectorAll('#filters button').forEach(button => {
+    button.classList.toggle(
+      'active',
+      button.dataset.filter === filter
+    );
+  });
+}
+
+$('form').addEventListener('submit', event => {
+  event.preventDefault();
+
+  const value = $('task').value.trim();
+
+  if (value) {
+    addTask(value);
+  }
+});
+
+$('filters').addEventListener('click', event => {
+  const selected = event.target.dataset.filter;
+
+  if (!selected) return;
+
+  filter = selected;
+  updateFilterButtons();
+  render();
+});
+
+loadTasks();
+</script>
+
+</body>
+</html>
